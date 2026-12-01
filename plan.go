@@ -116,14 +116,58 @@ func (p *planner) file(rel string) {
 		return
 	}
 	if info, err := os.Stat(filepath.Join(m.root, filepath.FromSlash(rel))); err == nil && info.IsDir() {
+		under := func(f string) bool {
+			return rel == "." || f == rel || strings.HasPrefix(f, rel+"/")
+		}
 		n := 0
 		for _, pkg := range m.packages {
-			if rel == "." || pkg.rel == rel || strings.HasPrefix(pkg.rel, rel+"/") {
+			if under(pkg.rel) {
 				p.roots[pkg.ImportPath] = true
 				n++
 			}
 		}
-		p.effect("%s/: directory → its %d packages and their dependents", rel, n)
+		var embedRoots, embedTest []string
+		for _, pkg := range m.packages {
+			if p.roots[pkg.ImportPath] {
+				continue
+			}
+			for _, f := range pkg.EmbedFiles {
+				if under(path.Join(pkg.rel, f)) {
+					p.roots[pkg.ImportPath] = true
+					embedRoots = append(embedRoots, pkg.rel)
+					break
+				}
+			}
+			if p.roots[pkg.ImportPath] {
+				continue
+			}
+			for _, f := range append(append([]string(nil), pkg.TestEmbedFiles...), pkg.XTestEmbedFiles...) {
+				if under(path.Join(pkg.rel, f)) {
+					p.whole[pkg.ImportPath] = true
+					embedTest = append(embedTest, pkg.rel)
+					break
+				}
+			}
+		}
+		tdOwner := m.testdataOwner(rel, true)
+		if tdOwner != nil && !p.roots[tdOwner.ImportPath] {
+			p.whole[tdOwner.ImportPath] = true
+		}
+		if n > 0 {
+			p.effect("%s/: directory → its %d packages and their dependents", rel, n)
+		}
+		for _, r := range embedRoots {
+			p.effect("%s/: embedded → package %s and its dependents", rel, r)
+		}
+		for _, r := range embedTest {
+			p.effect("%s/: embedded by tests → package %s", rel, r)
+		}
+		if tdOwner != nil && !p.roots[tdOwner.ImportPath] {
+			p.effect("%s/: test data → package %s", rel, tdOwner.rel)
+		}
+		if n == 0 && len(embedRoots) == 0 && len(embedTest) == 0 && tdOwner == nil {
+			p.effect("%s/: directory → its 0 packages and their dependents", rel)
+		}
 		return
 	}
 	base := path.Base(rel)
@@ -144,8 +188,8 @@ func (p *planner) file(rel string) {
 				p.roots[owner.ImportPath] = true
 				p.effect("%s: embedded → package %s and its dependents", rel, owner.rel)
 			default:
-				p.roots[owner.ImportPath] = true
-				p.effect("%s: test data → package %s and its dependents", rel, owner.rel)
+				p.whole[owner.ImportPath] = true
+				p.effect("%s: test data → package %s", rel, owner.rel)
 			}
 			return
 		}
@@ -248,16 +292,16 @@ func (p *planner) file(rel string) {
 			p.uncover = append(p.uncover, rel+":"+fn)
 		}
 	}
-	var what []string
-	what = append(what, fc.changed...)
-	if len(fc.names) > 0 {
-		what = append(what, fc.names...)
-	}
-	if len(what) == 0 {
+	if len(fc.changed) == 0 && len(fc.names) == 0 {
 		p.effect("%s: only added %s, which nothing ran before", rel, strings.Join(fc.added, ", "))
 		return
 	}
-	p.effect("%s: %s → %d tests that ran them", rel, strings.Join(what, ", "), len(p.fromMap)-before)
+	if len(fc.changed) > 0 {
+		p.effect("%s: %s → %d tests that ran them", rel, strings.Join(fc.changed, ", "), len(p.fromMap)-before)
+	}
+	if len(fc.names) > 0 {
+		p.effect("%s: %s → the tests that use them", rel, strings.Join(fc.names, ", "))
+	}
 }
 
 type parsedFile struct {
@@ -336,31 +380,153 @@ func (p *planner) uses(pf *parsedFile, n ast.Node) bool {
 	return found
 }
 
-// resolveNames follows changed vars and consts to the declarations and
-// functions that use them.
+// valueUses reports whether a var or const specification refers to a changed
+// name in its type or initializer expressions.
+func (p *planner) valueUses(pf *parsedFile, vs *ast.ValueSpec) bool {
+	if vs.Type != nil && p.uses(pf, vs.Type) {
+		return true
+	}
+	for _, v := range vs.Values {
+		if p.uses(pf, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// typeUses reports whether a type specification refers to a changed name in
+// its type parameters or underlying type, ignoring declared field and method
+// names so a field named Limit does not match a changed const Limit.
+func (p *planner) typeUses(pf *parsedFile, ts *ast.TypeSpec) bool {
+	found := false
+	var visit func(n ast.Node) bool
+	visit = func(n ast.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.Field:
+			if x.Type != nil {
+				ast.Inspect(x.Type, visit)
+			}
+			return false
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok {
+				if ip, ok := pf.imports[id.Name]; ok && p.names[ip][x.Sel.Name] {
+					found = true
+					return false
+				}
+			}
+			ast.Inspect(x.X, visit)
+			return false
+		case *ast.Ident:
+			found = p.names[pf.owner][x.Name]
+			return false
+		}
+		return true
+	}
+	if ts.TypeParams != nil {
+		ast.Inspect(ts.TypeParams, visit)
+	}
+	if !found && ts.Type != nil {
+		ast.Inspect(ts.Type, visit)
+	}
+	return found
+}
+
+// isInterfaceCheck reports whether vs is a side-effect-free compile-time
+// assertion such as `var _ I = (*t)(nil)`, `var _ I = t{}`, or `var _ I = &t{}`.
+func isInterfaceCheck(vs *ast.ValueSpec) bool {
+	if vs.Type == nil || len(vs.Names) != 1 || vs.Names[0].Name != "_" || len(vs.Values) != 1 {
+		return false
+	}
+	switch v := vs.Values[0].(type) {
+	case *ast.CompositeLit:
+		return len(v.Elts) == 0
+	case *ast.UnaryExpr:
+		lit, ok := v.X.(*ast.CompositeLit)
+		return v.Op == token.AND && ok && len(lit.Elts) == 0
+	case *ast.CallExpr:
+		if len(v.Args) != 1 {
+			return false
+		}
+		id, ok := v.Args[0].(*ast.Ident)
+		return ok && id.Name == "nil"
+	}
+	return false
+}
+
+// resolveNames follows changed vars, consts, and unexported types to the
+// declarations and functions that use them.
 func (p *planner) resolveNames() {
 	if len(p.names) == 0 {
 		return
+	}
+	noted := map[string]bool{}
+	noteFallback := func(key, format string, args ...any) {
+		if !noted[key] {
+			noted[key] = true
+			p.effect(format, args...)
+		}
 	}
 	for grew := true; grew; {
 		grew = false
 		for _, pf := range p.files() {
 			for _, decl := range pf.f.Decls {
 				gd, ok := decl.(*ast.GenDecl)
-				if !ok || (gd.Tok != token.VAR && gd.Tok != token.CONST) {
+				if !ok {
 					continue
 				}
-				for _, spec := range gd.Specs {
-					vs := spec.(*ast.ValueSpec)
-					if !p.uses(pf, vs) {
-						continue
+				switch gd.Tok {
+				case token.VAR, token.CONST:
+					for _, spec := range gd.Specs {
+						vs := spec.(*ast.ValueSpec)
+						if !p.valueUses(pf, vs) {
+							continue
+						}
+						for _, name := range vs.Names {
+							if name.Name == "_" {
+								if gd.Tok == token.VAR && !isInterfaceCheck(vs) {
+									if pf.test {
+										p.whole[pf.pkg.ImportPath] = true
+										noteFallback("blank:"+pf.rel, "%s: blank var uses changed declaration → package %s", pf.rel, pf.pkg.rel)
+									} else {
+										p.roots[pf.pkg.ImportPath] = true
+										noteFallback("blank:"+pf.rel, "%s: blank var uses changed declaration → package %s and its dependents", pf.rel, pf.pkg.rel)
+									}
+								}
+								continue
+							}
+							if p.names[pf.owner] == nil {
+								p.names[pf.owner] = map[string]bool{}
+							}
+							if !p.names[pf.owner][name.Name] {
+								p.names[pf.owner][name.Name] = true
+								grew = true
+							}
+						}
 					}
-					for _, name := range vs.Names {
+				case token.TYPE:
+					for _, spec := range gd.Specs {
+						ts := spec.(*ast.TypeSpec)
+						if !p.typeUses(pf, ts) {
+							continue
+						}
+						if ast.IsExported(ts.Name.Name) {
+							if pf.test {
+								p.whole[pf.pkg.ImportPath] = true
+								noteFallback("type:"+pf.owner+":"+ts.Name.Name, "%s: type %s uses changed declaration → package %s", pf.rel, ts.Name.Name, pf.pkg.rel)
+							} else {
+								p.roots[pf.pkg.ImportPath] = true
+								noteFallback("type:"+pf.owner+":"+ts.Name.Name, "%s: exported type %s uses changed declaration → package %s and its dependents", pf.rel, ts.Name.Name, pf.pkg.rel)
+							}
+							continue
+						}
 						if p.names[pf.owner] == nil {
 							p.names[pf.owner] = map[string]bool{}
 						}
-						if !p.names[pf.owner][name.Name] {
-							p.names[pf.owner][name.Name] = true
+						if !p.names[pf.owner][ts.Name.Name] {
+							p.names[pf.owner][ts.Name.Name] = true
 							grew = true
 						}
 					}
@@ -377,8 +543,13 @@ func (p *planner) resolveNames() {
 			key := funcKey(fd)
 			switch {
 			case !pf.test:
-				p.prod[pf.pkg.ImportPath] = true
-				p.mapTests(pf.rel + ":" + key)
+				if key == "init" {
+					p.roots[pf.pkg.ImportPath] = true
+					noteFallback("init:"+pf.rel, "%s: init uses changed declaration → package %s and its dependents", pf.rel, pf.pkg.rel)
+				} else {
+					p.prod[pf.pkg.ImportPath] = true
+					p.mapTests(pf.rel + ":" + key)
+				}
 			case isTestFunc(key):
 				p.addTest(pf.pkg.ImportPath, key)
 			case !strings.HasPrefix(key, "Benchmark"):

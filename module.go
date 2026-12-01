@@ -309,15 +309,28 @@ func (m *module) owner(rel string) (pkg *goPackage, embedded, testOnly bool) {
 			}
 		}
 	}
+	if p := m.testdataOwner(rel, false); p != nil {
+		return p, false, true
+	}
+	return nil, false, false
+}
+
+// testdataOwner finds the package that owns a file inside a testdata
+// directory, or (when includeSelf is true) a testdata directory itself.
+func (m *module) testdataOwner(rel string, includeSelf bool) *goPackage {
 	parts := strings.Split(rel, "/")
-	for i := len(parts) - 2; i >= 0; i-- {
+	start := len(parts) - 2
+	if includeSelf {
+		start = len(parts) - 1
+	}
+	for i := start; i >= 0; i-- {
 		if parts[i] == "testdata" {
 			if p := m.byDir[path.Join(append([]string{"."}, parts[:i]...)...)]; p != nil {
-				return p, false, true
+				return p
 			}
 		}
 	}
-	return nil, false, false
+	return nil
 }
 
 // readLines reads a small text file into lines; missing files read as none.

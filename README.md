@@ -33,12 +33,14 @@ reach the change. A repository without commits runs every package.
   imports them, directly or through tests.
 - **With a map** it runs only the tests that executed a changed
   function. Changes are compared token by token, so comments and formatting
-  select nothing. A changed `var` or `const` selects the tests that ran a
-  function using it, across packages. A changed test runs by name.
+  select nothing. A changed `var`, `const` or unexported `type` selects the
+  tests that ran a function using it (falling back to packages if an exported
+  type, `init` or side-effecting blank `var` depends on it). A changed test
+  runs by name.
 - **It falls back to whole packages** when coverage cannot attribute a change:
-  changed types, new or removed methods (interfaces), `init`, `//go:`
+  changed exported types, new or removed methods (interfaces), `init`, `//go:`
   directives and build constraints, side-effect imports, test helpers, test
-  data and embedded files. `go.mod`, `go.sum`, `go.work`, the modules of the
+  data (its own package) and embedded files. `go.mod`, `go.sum`, `go.work`, the modules of the
   `go.work` in use, local `replace` directories and files outside every
   package run everything; so does a `go.work` or `replace` directory outside
   the repository, whose changes git cannot show. `*.md` and `.github/**` are ignored by default (`-ignore`).

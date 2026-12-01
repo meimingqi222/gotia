@@ -18,15 +18,23 @@ const Limit = 1
 
 var derived = Limit * 2
 
+type opts struct{ n int }
+
+var _ any = (*opts)(nil)
+
+type hidden struct{ k int }
+
+type Holder struct{ h *hidden }
+
 func Run() int { return derived }
 
-func Other() int { return 0 }
+func Other() int { var o opts; return o.n }
 
 func Unused() {}
 
 func (a *Agent) Close() {}
 
-type Agent struct{}
+type Agent struct{ Limit int }
 `,
 	"lib/lib_test.go": `package lib
 
@@ -98,16 +106,25 @@ func TestPlan(t *testing.T) {
 		want                 want
 	}{
 		{name: "a changed body selects the tests that ran it", file: "lib/lib.go",
-			from: "func Other() int { return 0 }", to: "func Other() int { return 1 }",
+			from: "func Other() int { var o opts; return o.n }", to: "func Other() int { var o opts; return o.n + 1 }",
 			want: want{tests: lib("TestAlways", "TestOther"), whole: []string{"cmd"}}},
 		{name: "comments and layout select nothing", file: "lib/lib.go",
-			from: "func Other() int { return 0 }", to: "// Other is zero.\nfunc Other() int {\n\treturn 0\n}",
+			from: "func Other() int { var o opts; return o.n }", to: "// Other is zero.\nfunc Other() int {\n\tvar o opts\n\treturn o.n\n}",
 			want: want{}},
 		{name: "a const reaches its users through other declarations and imports", file: "lib/lib.go",
 			from: "const Limit = 1", to: "const Limit = 2",
 			want: want{tests: lib("TestAlways", "TestE", "TestLimit", "TestRun"), whole: []string{"cmd"}}},
-		{name: "a changed type falls back to packages", file: "lib/lib.go",
-			from: "type Agent struct{}", to: "type Agent struct{ n int }",
+		{name: "an unexported type selects only the tests that use it", file: "lib/lib.go",
+			from: "type opts struct{ n int }", to: "type opts struct{ n int; m string }",
+			want: want{tests: lib("TestAlways", "TestOther"), whole: []string{"cmd"}}},
+		{name: "an unexported type used by an exported type falls back to packages", file: "lib/lib.go",
+			from: "type hidden struct{ k int }", to: "type hidden struct{ k int64 }",
+			want: want{whole: []string{"cmd", "lib"}}},
+		{name: "a changed exported type falls back to packages", file: "lib/lib.go",
+			from: "type Agent struct{ Limit int }", to: "type Agent struct{ Limit int; n int }",
+			want: want{whole: []string{"cmd", "lib"}}},
+		{name: "a removed exported type falls back to packages", file: "lib/lib.go",
+			from: "type Holder struct{ h *hidden }", to: "",
 			want: want{whole: []string{"cmd", "lib"}}},
 		{name: "a new method may satisfy an interface", file: "lib/lib.go",
 			from: "type Agent", to: "func (a *Agent) String() string { return \"\" }\n\ntype Agent",
@@ -127,14 +144,14 @@ func TestPlan(t *testing.T) {
 		{name: "a changed test helper runs its package", file: "lib/lib_test.go",
 			from: "return 1", to: "return 2",
 			want: want{whole: []string{"lib"}}},
-		{name: "test data runs its package and dependents", file: "lib/testdata/in.json",
-			want: want{whole: []string{"cmd", "lib"}}},
+		{name: "test data runs its package", file: "lib/testdata/in.json",
+			want: want{whole: []string{"lib"}}},
 		{name: "an ignored file selects nothing", file: "README.md",
 			want: want{}},
 		{name: "an unknown file runs everything", file: "Makefile",
 			want: want{whole: []string{"cmd", "lib"}}},
 		{name: "without a map a change runs its package and dependents", file: "lib/lib.go", noMap: true,
-			from: "func Other() int { return 0 }", to: "func Other() int { return 1 }",
+			from: "func Other() int { var o opts; return o.n }", to: "func Other() int { var o opts; return o.n + 1 }",
 			want: want{whole: []string{"cmd", "lib"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -307,4 +324,100 @@ func TestPatternsAndNoCommit(t *testing.T) {
 			t.Errorf("gotia test %v ran %v, want %v", tc.paths, got, tc.want)
 		}
 	}
+}
+
+func TestPlanUnexportedTypePropagationAndDirectories(t *testing.T) {
+	t.Run("unexported type skips recorded dependents that never used it", func(t *testing.T) {
+		m := fixtureModule(t)
+		src := strings.Replace(fixture["lib/lib.go"], "type opts struct{ n int }", "type opts struct{ n int; m bool }", 1)
+		if err := os.WriteFile(filepath.Join(m.root, "lib", "lib.go"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c := fixtureMap()
+		c.Packages["cmd"] = 4
+		c.Tests = append(c.Tests, "cmd TestCmdA", "cmd TestCmdB", "cmd TestCmdC", "cmd TestCmdD")
+		p := newPlanner(m, c, "base", splitList(defaultIgnore))
+		p.before = func(rel string) []byte { return []byte(fixture[rel]) }
+		p.file("lib/lib.go")
+		pl := p.finish(false)
+		wantTests := map[string][]string{"lib": {"TestAlways", "TestOther"}}
+		if !reflect.DeepEqual(pl.Tests, wantTests) || len(pl.Whole) != 0 {
+			t.Fatalf("tests=%v whole=%v, want tests=%v whole=[]\neffects: %s", pl.Tests, pl.Whole, wantTests, strings.Join(pl.Effects, "; "))
+		}
+	})
+
+	t.Run("const used in exported array type falls back to packages", func(t *testing.T) {
+		m := fixtureModule(t)
+		before := fixture["lib/lib.go"] + "\ntype Buf [Limit]byte\n"
+		after := strings.Replace(before, "const Limit = 1", "const Limit = 2", 1)
+		if err := os.WriteFile(filepath.Join(m.root, "lib", "lib.go"), []byte(after), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p := newPlanner(m, fixtureMap(), "base", splitList(defaultIgnore))
+		p.before = func(rel string) []byte {
+			if rel == "lib/lib.go" {
+				return []byte(before)
+			}
+			return []byte(fixture[rel])
+		}
+		p.file("lib/lib.go")
+		pl := p.finish(false)
+		if !slices.Equal(pl.Whole, []string{"cmd", "lib"}) {
+			t.Fatalf("whole=%v, want [cmd lib]\neffects: %s", pl.Whole, strings.Join(pl.Effects, "; "))
+		}
+	})
+
+	t.Run("unexported type used by init or side-effecting blank var falls back", func(t *testing.T) {
+		for _, extra := range []string{
+			"\nfunc init() { _ = opts{} }\n",
+			"\nfunc register(any) int { return 0 }\nvar _ = register(opts{})\n",
+		} {
+			m := fixtureModule(t)
+			before := fixture["lib/lib.go"] + extra
+			after := strings.Replace(before, "type opts struct{ n int }", "type opts struct{ n int; m bool }", 1)
+			if err := os.WriteFile(filepath.Join(m.root, "lib", "lib.go"), []byte(after), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			p := newPlanner(m, fixtureMap(), "base", splitList(defaultIgnore))
+			p.before = func(rel string) []byte {
+				if rel == "lib/lib.go" {
+					return []byte(before)
+				}
+				return []byte(fixture[rel])
+			}
+			p.file("lib/lib.go")
+			pl := p.finish(false)
+			if !slices.Equal(pl.Whole, []string{"cmd", "lib"}) {
+				t.Fatalf("extra=%q: whole=%v, want [cmd lib]\neffects: %s", extra, pl.Whole, strings.Join(pl.Effects, "; "))
+			}
+		}
+	})
+
+	t.Run("directory paths match embedded files and testdata", func(t *testing.T) {
+		m := fixtureModule(t)
+		libPkg := m.byDir["lib"]
+		libPkg.EmbedFiles = []string{"dist/index.html"}
+		libPkg.TestEmbedFiles = []string{"fixtures/case.txt"}
+		for _, dir := range []string{"lib/dist", "lib/fixtures", "lib/testdata"} {
+			if err := os.MkdirAll(filepath.Join(m.root, filepath.FromSlash(dir)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, tc := range []struct {
+			dir  string
+			want []string
+		}{
+			{"lib/dist", []string{"cmd", "lib"}},
+			{"lib/fixtures", []string{"lib"}},
+			{"lib/testdata", []string{"lib"}},
+		} {
+			p := newPlanner(m, fixtureMap(), "base", splitList(defaultIgnore))
+			p.before = func(rel string) []byte { return []byte(fixture[rel]) }
+			p.file(tc.dir)
+			pl := p.finish(false)
+			if !slices.Equal(pl.Whole, tc.want) {
+				t.Errorf("dir %s: whole=%v, want %v (effects: %s)", tc.dir, pl.Whole, tc.want, strings.Join(pl.Effects, "; "))
+			}
+		}
+	})
 }

@@ -79,7 +79,7 @@ func cmdTest(args []string) error {
 		err = execute(m, pl, goFlags)
 	}
 	if refresh {
-		if log, err := recordInBackground(m, pl.refresh, pl.refreshFlags); err != nil {
+		if log, err := recordInBackground(m, pl.refresh, *ignore, pl.refreshFlags); err != nil {
 			fmt.Fprintln(os.Stderr, "gotia: could not update the map in the background:", err)
 		} else {
 			note("updating the map in the background (log: %s)", log)
@@ -103,7 +103,7 @@ func autoRecord() bool {
 
 // recordInBackground starts gotia record for file in a process of its own
 // on half the CPUs, so the next gotia test selects from a current map.
-func recordInBackground(m *module, file string, buildFlags []string) (string, error) {
+func recordInBackground(m *module, file, ignore string, buildFlags []string) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -117,7 +117,7 @@ func recordInBackground(m *module, file string, buildFlags []string) (string, er
 		return "", err
 	}
 	defer out.Close()
-	args := append([]string{"record", "-map", file, "-j", strconv.Itoa(max(1, runtime.NumCPU()/2)), "--"}, buildFlags...)
+	args := append([]string{"record", "-map", file, "-j", strconv.Itoa(max(1, runtime.NumCPU()/2)), "-ignore", ignore, "--"}, buildFlags...)
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = m.root
 	cmd.Stdout, cmd.Stderr = out, out

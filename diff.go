@@ -47,8 +47,20 @@ func diffGoFile(before, after []byte) (fileChange, error) {
 		}
 	}
 	for name, o := range old.types {
-		if c, ok := cur.types[name]; ok && c != o && fc.fallback == "" {
-			fc.fallback = "type " + name + " changed"
+		c, ok := cur.types[name]
+		if ok && c == o {
+			continue
+		}
+		if ast.IsExported(name) {
+			if fc.fallback == "" {
+				if !ok {
+					fc.fallback = "type " + name + " removed"
+				} else {
+					fc.fallback = "type " + name + " changed"
+				}
+			}
+		} else if ok {
+			fc.names = append(fc.names, name)
 		}
 	}
 	implicit := func(key string) bool { return key == "init" || strings.HasPrefix(key, "(") }
