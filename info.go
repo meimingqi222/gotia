@@ -101,9 +101,10 @@ func contains(list []int, v int) bool {
 
 const guide = `## Running tests
 
-- After changing Go code, run ` + "`go tool gotia test`" + ` instead of ` + "`go test ./...`" + `. It runs only
-  the tests the change can affect (committed, staged, unstaged and untracked
-  changes) and prints one line per changed file saying what it selected and why.
+- After edits, run the repository's test entry point if it wraps gotia, or
+  run ` + "`go tool gotia test`" + `. Gotia checks committed, staged, unstaged and untracked
+  changes, including non-Go inputs the repository declares in ` + "`.gotia.json`" + `.
+  It prints what it selected and why.
 - It takes go test flags directly: ` + "`go tool gotia test -race -count=1`" + `. ` + "`./pkg/...`" + ` keeps
   only the changes under pkg; a file or directory runs what it affects as if it
   changed. ` + "`-list`" + ` previews the plan; ` + "`-json`" + ` prints it with the exact go test

@@ -15,49 +15,62 @@ import (
 
 // plan is what gotia test decided to run and why.
 type plan struct {
-	Base      string              `json:"base"`               // commit the changes are measured against
-	Map       bool                `json:"map"`                // whether per-test selection was used
-	MapNote   string              `json:"map_note,omitempty"` // why not, or how stale it is
-	Effects   []string            `json:"effects"`            // one line per change: what it selects and why
-	Whole     []string            `json:"whole_packages"`     // packages run in full
-	Tests     map[string][]string `json:"tests"`              // package → selected top-level tests
-	Uncovered []string            `json:"uncovered,omitempty"`
-	Skipped   int                 `json:"skipped_packages"` // packages not run at all
-	Commands  [][]string          `json:"commands"`
+	Base       string              `json:"base"`               // commit the changes are measured against
+	Map        bool                `json:"map"`                // whether per-test selection was used
+	MapNote    string              `json:"map_note,omitempty"` // why not, or how stale it is
+	FullReason string              `json:"full_reason,omitempty"`
+	Effects    []string            `json:"effects"`        // one line per change: what it selects and why
+	Whole      []string            `json:"whole_packages"` // packages run in full
+	Tests      map[string][]string `json:"tests"`          // package → selected top-level tests
+	Uncovered  []string            `json:"uncovered,omitempty"`
+	Skipped    int                 `json:"skipped_packages"`  // packages not run at all
+	Prepare    [][]string          `json:"prepare,omitempty"` // commands run before the Go tests
+	Commands   [][]string          `json:"commands"`
 
 	// refresh, when set, is a default map that is missing or behind HEAD,
 	// to record with refreshFlags.
 	refresh      string
 	refreshFlags []string
+	external     bool // tests may read inputs outside the Go test cache's view
 }
 
 type planner struct {
-	m       *module
-	c       *coverMap
-	base    string
-	all     bool
-	roots   map[string]bool            // package and dependents run whole
-	whole   map[string]bool            // package runs whole
-	tests   map[string]map[string]bool // package → tests by name
-	prod    map[string]bool            // packages with function-level production changes
-	touched map[string]bool            // packages whose own tests changed
-	names   map[string]map[string]bool // package → changed var and const names
-	effects []string
-	uncover []string
-	parsed  []*parsedFile
-	ignore  []string
-	fromMap map[int]bool            // tests selected through the map, for counts
-	before  func(rel string) []byte // a file at base; nil when it did not exist
+	m          *module
+	c          *coverMap
+	base       string
+	fullReason string
+	external   bool
+	roots      map[string]bool            // package and dependents run whole
+	whole      map[string]bool            // package runs whole
+	tests      map[string]map[string]bool // package → tests by name
+	prod       map[string]bool            // packages with function-level production changes
+	touched    map[string]bool            // packages whose own tests changed
+	names      map[string]map[string]bool // package → changed var and const names
+	effects    []string
+	uncover    []string
+	parsed     []*parsedFile
+	ignore     []string
+	fromMap    map[int]bool            // tests selected through the map, for counts
+	before     func(rel string) []byte // a file at base; nil when it did not exist
 }
 
 func newPlanner(m *module, c *coverMap, base string, ignore []string) *planner {
-	return &planner{m: m, c: c, base: base, ignore: ignore, before: func(rel string) []byte { return m.fileAt(base, rel) },
+	patterns := append(append([]string(nil), ignore...), m.config.Ignore...)
+	return &planner{m: m, c: c, base: base, ignore: patterns, before: func(rel string) []byte { return m.fileAt(base, rel) },
 		roots: map[string]bool{}, whole: map[string]bool{}, tests: map[string]map[string]bool{},
 		prod: map[string]bool{}, touched: map[string]bool{}, names: map[string]map[string]bool{}, fromMap: map[int]bool{}}
 }
 
 func (p *planner) effect(format string, args ...any) {
 	p.effects = append(p.effects, fmt.Sprintf(format, args...))
+}
+
+func (p *planner) everyPackage(format string, args ...any) {
+	effect := fmt.Sprintf(format, args...)
+	if p.fullReason == "" {
+		p.fullReason = effect
+	}
+	p.effects = append(p.effects, effect)
 }
 
 func (p *planner) addTest(importPath, name string) {
@@ -100,8 +113,29 @@ func (p *planner) ignored(rel string) bool {
 
 // unseen marks a directory the build reads that git cannot show changes of.
 func (p *planner) unseen(rel string) {
-	p.all = true
-	p.effect("%s: read by the build but outside the repository, so its changes are unknown → every package", rel)
+	p.everyPackage("%s: read by the build but outside the repository, so its changes are unknown → every package", rel)
+}
+
+func (p *planner) declaredInput(rel string, dir bool) bool {
+	matched := false
+	for _, rule := range p.m.config.Inputs {
+		if !rule.matches(rel, dir) {
+			continue
+		}
+		matched, p.external = true, true
+		pkg := p.m.byDir[rule.Package]
+		switch {
+		case pkg == nil:
+			p.everyPackage("%s: declared input of unavailable package %s → every package", rel, rule.Package)
+		case rule.Kind == "build":
+			p.roots[pkg.ImportPath] = true
+			p.effect("%s: declared build input → package %s and its dependents", rel, rule.Package)
+		default:
+			p.whole[pkg.ImportPath] = true
+			p.effect("%s: declared test input → package %s", rel, rule.Package)
+		}
+	}
+	return matched
 }
 
 func (p *planner) file(rel string) {
@@ -111,11 +145,11 @@ func (p *planner) file(rel string) {
 			p.effect("%s: ignored", rel)
 			return
 		}
-		p.all = true
-		p.effect("%s: outside the module, read through go.work or a replace → every package", rel)
+		p.everyPackage("%s: outside the module, read through go.work or a replace → every package", rel)
 		return
 	}
 	if info, err := os.Stat(filepath.Join(m.root, filepath.FromSlash(rel))); err == nil && info.IsDir() {
+		declared := p.declaredInput(rel, true)
 		under := func(f string) bool {
 			return rel == "." || f == rel || strings.HasPrefix(f, rel+"/")
 		}
@@ -165,20 +199,25 @@ func (p *planner) file(rel string) {
 		if tdOwner != nil && !p.roots[tdOwner.ImportPath] {
 			p.effect("%s/: test data → package %s", rel, tdOwner.rel)
 		}
-		if n == 0 && len(embedRoots) == 0 && len(embedTest) == 0 && tdOwner == nil {
+		if !declared && n == 0 && len(embedRoots) == 0 && len(embedTest) == 0 && tdOwner == nil {
 			p.effect("%s/: directory → its 0 packages and their dependents", rel)
 		}
 		return
 	}
+	if rel == configFile {
+		p.external = true
+		p.everyPackage("%s: test input rules changed → every package", rel)
+		return
+	}
 	base := path.Base(rel)
 	if base == "go.mod" || base == "go.sum" || base == "go.work" || base == "go.work.sum" || strings.HasPrefix(rel, "vendor/") {
-		p.all = true
-		p.effect("%s: dependencies changed → every package", rel)
+		p.everyPackage("%s: dependencies changed → every package", rel)
 		return
 	}
 	dir := path.Dir(rel)
 	pkg := m.byDir[dir]
 	if path.Ext(rel) != ".go" {
+		declared := p.declaredInput(rel, false)
 		if owner, embedded, testOnly := m.owner(rel); owner != nil {
 			switch {
 			case embedded && testOnly:
@@ -193,6 +232,9 @@ func (p *planner) file(rel string) {
 			}
 			return
 		}
+		if declared {
+			return
+		}
 		if p.ignored(rel) {
 			p.effect("%s: ignored", rel)
 			return
@@ -202,13 +244,11 @@ func (p *planner) file(rel string) {
 			p.effect("%s: file in package %s → it and its dependents", rel, pkg.rel)
 			return
 		}
-		p.all = true
-		p.effect("%s: not a Go file of any package → every package (ignore it with -ignore)", rel)
+		p.everyPackage("%s: no package declares this file as an input → every package", rel)
 		return
 	}
 	if pkg == nil {
-		p.all = true
-		p.effect("%s: in no package of this build → every package", rel)
+		p.everyPackage("%s: in no package of this build → every package", rel)
 		return
 	}
 	for _, f := range pkg.IgnoredGoFiles {
@@ -562,8 +602,12 @@ func (p *planner) resolveNames() {
 func (p *planner) finish(goFlagsRun bool) *plan {
 	m := p.m
 	p.resolveNames()
-	pl := &plan{Base: p.base, Map: p.c != nil, Effects: p.effects, Whole: []string{}, Tests: map[string][]string{}, Uncovered: p.uncover, Commands: [][]string{}}
-	if p.all {
+	pl := &plan{
+		Base: p.base, Map: p.c != nil, Effects: p.effects, FullReason: p.fullReason,
+		Whole: []string{}, Tests: map[string][]string{}, Uncovered: p.uncover,
+		Commands: [][]string{}, external: p.external,
+	}
+	if p.fullReason != "" {
 		for _, pkg := range m.packages {
 			p.whole[pkg.ImportPath] = true
 		}

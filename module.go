@@ -20,6 +20,7 @@ type goPackage struct {
 	TestGoFiles, XTestGoFiles                   []string
 	EmbedFiles, TestEmbedFiles, XTestEmbedFiles []string
 	Imports, TestImports, XTestImports          []string
+	Error                                       *struct{ Err string }
 
 	rel string // module-relative directory, slash-separated ("." for the root)
 }
@@ -32,6 +33,7 @@ type module struct {
 	packages   []*goPackage
 	byPath     map[string]*goPackage
 	byDir      map[string]*goPackage // by rel
+	config     projectConfig
 }
 
 // loadModule lists the module's packages as a build with buildFlags (such as
@@ -45,6 +47,9 @@ func loadModule(dir string, buildFlags []string) (*module, error) {
 		return nil, errors.New("not inside a Go module")
 	}
 	m := &module{root: filepath.Dir(gomod), byPath: map[string]*goPackage{}, byDir: map[string]*goPackage{}}
+	if m.config, err = readConfig(m.root); err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(gomod)
 	if err != nil {
 		return nil, err
@@ -55,7 +60,12 @@ func loadModule(dir string, buildFlags []string) (*module, error) {
 			break
 		}
 	}
-	cmd := exec.Command("go", append(append([]string{"list", "-json"}, buildFlags...), "./...")...)
+	args := []string{"list", "-json"}
+	if len(m.config.Prepare) > 0 {
+		// Generated embed files may be absent until the selected preparation runs.
+		args = append(args, "-e")
+	}
+	cmd := exec.Command("go", append(append(args, buildFlags...), "./...")...)
 	cmd.Dir = m.root
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -76,6 +86,16 @@ func loadModule(dir string, buildFlags []string) (*module, error) {
 			return nil, err
 		}
 		pkg.rel = filepath.ToSlash(rel)
+		if pkg.Error != nil {
+			prepared := false
+			for _, rule := range m.config.Prepare {
+				prepared = prepared || rule.Package == pkg.rel
+			}
+			if !prepared || !strings.HasPrefix(pkg.Error.Err, "pattern ") ||
+				!strings.HasSuffix(pkg.Error.Err, ": no matching files found") {
+				return nil, fmt.Errorf("go list: %s: %s", pkg.ImportPath, pkg.Error.Err)
+			}
+		}
 		m.packages = append(m.packages, pkg)
 		m.byPath[pkg.ImportPath] = pkg
 		m.byDir[pkg.rel] = pkg

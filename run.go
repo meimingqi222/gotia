@@ -62,7 +62,14 @@ func cmdTest(args []string) error {
 			pl.MapNote = strings.TrimPrefix(note+"; ", "; ") + update
 		}
 	}
+	if pl.external && !hasFlag(goFlags, "count") {
+		goFlags = append([]string{"-count=1"}, goFlags...)
+	}
 	pl.commands(m, goFlags)
+	pl.Prepare = m.preparations(func(pkg *goPackage) bool {
+		name := m.short(pkg.ImportPath)
+		return slices.Contains(pl.Whole, name) || len(pl.Tests[name]) > 0
+	})
 	if *jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -70,12 +77,25 @@ func cmdTest(args []string) error {
 	}
 	report(pl)
 	if *list {
-		for _, c := range pl.Commands {
-			fmt.Println("  " + strings.Join(quote(c), " "))
+		for _, group := range [][][]string{pl.Prepare, pl.Commands} {
+			for _, c := range group {
+				fmt.Println("  " + strings.Join(quote(c), " "))
+			}
 		}
 		return nil
 	}
 	if len(pl.Commands) > 0 {
+		if len(pl.Prepare) > 0 {
+			unlock, err := m.lockPreparedInputs()
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			if err := m.prepare(pl.Prepare); err != nil {
+				note("FAIL: %s", err)
+				return err
+			}
+		}
 		err = execute(m, pl, goFlags)
 	}
 	if refresh {
@@ -129,7 +149,7 @@ func recordInBackground(m *module, file, ignore string, buildFlags []string) (st
 }
 
 func allPlan(m *module, why string) *plan {
-	pl := &plan{Effects: []string{why}, Tests: map[string][]string{}}
+	pl := &plan{Effects: []string{why}, FullReason: why, Tests: map[string][]string{}}
 	for _, pkg := range m.packages {
 		pl.Whole = append(pl.Whole, m.short(pkg.ImportPath))
 	}
@@ -266,6 +286,8 @@ func makePlan(m *module, mapFile, base string, paths, ignore, goFlags []string) 
 
 func report(pl *plan) {
 	switch {
+	case pl.FullReason != "":
+		note("full test selection: %s", pl.FullReason)
 	case pl.Map:
 		note("per-test selection from the coverage map at %.7s", pl.Base)
 	case pl.Base != "":
@@ -275,7 +297,9 @@ func report(pl *plan) {
 		note("%s", pl.MapNote)
 	}
 	for _, e := range pl.Effects {
-		note("%s", e)
+		if e != pl.FullReason {
+			note("%s", e)
+		}
 	}
 	if len(pl.Uncovered) > 0 {
 		note("no recorded test runs %s; add a test if it matters", strings.Join(pl.Uncovered, ", "))

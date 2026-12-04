@@ -183,15 +183,10 @@ func incrementalScope(wm *module, old *coverMap, ignore []string) (*scope, strin
 		}
 		p.file(rel)
 	}
-	p.finish(false)
-	if p.all {
-		for _, e := range p.effects {
-			if strings.HasSuffix(e, "every package") || strings.Contains(e, "every package (") {
-				return nil, e
-			}
-		}
-		return nil, "a change affects every package"
+	if p.fullReason != "" {
+		return nil, p.fullReason
 	}
+	p.finish(false)
 	for ip := range p.whole {
 		sc.whole[wm.byPath[ip].rel] = true
 	}
@@ -217,8 +212,17 @@ func gotiaDirectives(src []byte) string {
 // lockMap takes the lock that lets one gotia record at a time write the
 // map: an operating system lock on the map's lock file, which ends with the
 // process that holds it however that process ends.
-func lockMap(file string) (unlock func(), err error) {
-	lock := file + ".lock"
+var errLockBusy = errors.New("lock is already held")
+
+func lockMap(file string) (func(), error) {
+	unlock, err := lockAt(file+".lock", false)
+	if errors.Is(err, errLockBusy) {
+		return nil, errors.New("another gotia record is updating the map")
+	}
+	return unlock, err
+}
+
+func lockAt(lock string, wait bool) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
 		return nil, err
 	}
@@ -226,18 +230,24 @@ func lockMap(file string) (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	ok, err := tryLock(f)
-	if err != nil || !ok {
-		f.Close()
-		if err == nil {
-			err = errors.New("another gotia record is updating the map")
+	for {
+		ok, err := tryLock(f)
+		if err != nil {
+			f.Close()
+			return nil, err
 		}
-		return nil, err
+		if ok {
+			return func() {
+				_ = unlockFile(f)
+				f.Close()
+			}, nil
+		}
+		if !wait {
+			f.Close()
+			return nil, errLockBusy
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	return func() {
-		_ = unlockFile(f)
-		f.Close()
-	}, nil
 }
 
 // mapLocked reports whether a gotia record is updating the map.
@@ -318,6 +328,13 @@ func record(m *module, o recordOptions) (recordStats, error) {
 	}
 	if old == nil && !o.full {
 		note("recording every test: %s", why)
+	}
+	prepare := wm.preparations(func(pkg *goPackage) bool {
+		return len(pkg.TestGoFiles)+len(pkg.XTestGoFiles) > 0 &&
+			(sc == nil || sc.whole[pkg.rel] || len(sc.tests[pkg.rel]) > 0 || old.Packages[pkg.rel] == 0)
+	})
+	if err := wm.prepare(prepare); err != nil {
+		return stats, err
 	}
 	env, err := wm.buildEnv()
 	if err != nil {

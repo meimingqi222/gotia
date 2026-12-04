@@ -45,6 +45,43 @@ reach the change. A repository without commits runs every package.
   package run everything; so does a `go.work` or `replace` directory outside
   the repository, whose changes git cannot show. `*.md` and `.github/**` are ignored by default (`-ignore`).
 
+## Inputs outside Go packages
+
+Put `.gotia.json` next to `go.mod` to declare inputs that Go cannot associate
+with a package. Both `gotia test` and `gotia record` load it automatically.
+
+```json
+{
+  "ignore": ["docs/**"],
+  "inputs": [
+    {"path": "web/src/**", "package": "host/web", "kind": "build"},
+    {"path": "fixtures/browser.json", "package": "host/web", "kind": "test"}
+  ],
+  "prepare": [
+    {"package": "host/web", "command": ["go", "run", "./internal/prepare-web"]}
+  ]
+}
+```
+
+Paths are module-relative. An input can name a file or a directory followed
+by `/**`. A `test` input runs the declared package. A `build` input also
+selects its dependents. Matching rules are combined with Go's own embed
+and testdata information. Use multiple rules for inputs with multiple
+consumers. Declared inputs bypass Go's test result cache because the test
+binary may read them through a subprocess. An unclassified non-Go file
+outside every package still selects all packages. Ignore patterns are
+added to the command's defaults or to the patterns supplied through
+`-ignore` or `GOTIA_IGNORE`.
+
+Optional preparation commands run from the module directory before testing
+selected consumers. During recording they run in the temporary checkout
+before test compilation. Use commands that can populate an empty checkout,
+and keep them cheap when their outputs already exist. `-list` and `-json`
+show the commands without executing them. Changes to `.gotia.json` trigger
+a full run and full recording across that change.
+
+## Coverage map updates
+
 A stale map stays correct: gotia measures changes against the map's commit,
 so it only selects more as HEAD moves on.
 

@@ -75,6 +75,103 @@ func TestIncrementalRecordMatchesFull(t *testing.T) {
 	}
 }
 
+// A cross-package input should rerun its consumers and prepare generated
+// assets in both the working tree and the empty recording worktree.
+func TestDeclaredInputsSelectAndRecord(t *testing.T) {
+	root, write, git := newRepo(t)
+	write(map[string]string{
+		"go.mod":     "module example.com/m\n\ngo 1.24\n",
+		".gitignore": "/a/prepared.txt\n",
+		".gotia.json": `{
+			"inputs": [
+				{"path": "web/fixtures/**", "package": "a", "kind": "test"},
+				{"path": "web/src/**", "package": "a", "kind": "build"}
+			],
+			"prepare": [{"package": "a", "command": ["go", "run", "./internal/prepare"]}]
+		}`,
+		"web/fixtures/case.txt": "fixture",
+		"web/src/index.ts":      "source",
+		"a/a.go": `package a
+import _ "embed"
+//go:embed prepared.txt
+var prepared string
+func A() {}
+`,
+		"a/a_test.go": `package a
+import "testing"
+func TestA(t *testing.T) {
+	if prepared != "ready" { t.Fatalf("prepared input = %q", prepared) }
+	A()
+}
+`,
+		"b/b.go":      "package b\nimport \"example.com/m/a\"\nfunc B() { a.A() }\n",
+		"b/b_test.go": "package b\nimport \"testing\"\nfunc TestB(t *testing.T) { B() }\n",
+		"c/c.go":      "package c\nfunc C() {}\n",
+		"c/c_test.go": "package c\nimport \"testing\"\nfunc TestC(t *testing.T) { C() }\n",
+		"internal/prepare/main.go": `package main
+import "os"
+func main() {
+	if err := os.WriteFile("a/prepared.txt", []byte("ready"), 0644); err != nil { panic(err) }
+}
+`,
+	})
+	git("init", "-q")
+	git("add", ".")
+	git("commit", "-q", "-m", "declare inputs")
+	m, err := loadModule(root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignore := splitList(defaultIgnore)
+	for _, tc := range []struct {
+		path string
+		want []string
+	}{
+		{"web/fixtures/case.txt", []string{"a"}},
+		{"web/src/index.ts", []string{"a", "b"}},
+		{"web", []string{"a", "b"}},
+		{"unknown.txt", []string{"a", "b", "c", "internal/prepare"}},
+	} {
+		pl, err := makePlan(m, "", "", []string{filepath.Join(root, tc.path)}, ignore, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(pl.Whole, tc.want) {
+			t.Errorf("%s selected %v, want %v", tc.path, pl.Whole, tc.want)
+		}
+	}
+	if t.Failed() {
+		t.FailNow()
+	}
+	t.Chdir(root)
+	t.Setenv("GOTIA_AUTO_RECORD", "0")
+	input := "web/fixtures/case.txt"
+	if err := cmdTest([]string{"-list", input}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "a", "prepared.txt")); !os.IsNotExist(err) {
+		t.Fatalf("a preview modified a prepared input: %v", err)
+	}
+	if err := cmdTest([]string{input}); err != nil {
+		t.Fatalf("test did not prepare its generated input: %v", err)
+	}
+	opts := recordOptions{file: filepath.Join(t.TempDir(), "map.json"), timeout: time.Minute, workers: 2, ignore: ignore}
+	if _, err := record(m, opts); err != nil {
+		t.Fatal(err)
+	}
+	c, why, _ := readMap(m, opts.file)
+	if c == nil || len(c.Always) != 0 {
+		t.Fatalf("initial record did not yield a usable map with passing tests: %v, %s", c, why)
+	}
+	write(map[string]string{"web/fixtures/case.txt": ""})
+	git("add", "-A")
+	git("commit", "-q", "-m", "delete a test input")
+	stats, err := record(m, opts)
+	if err != nil || stats.ran != 1 || stats.kept != 2 {
+		t.Fatalf("incremental record for deleted test input: %+v, %v", stats, err)
+	}
+}
+
 // TestRecordUnderOtherBuildFlags: a map recorded without -tags must not be
 // kept or updated by a record with them, which sees other tests and
 // packages, and gotia test with other -tags must not use it.
